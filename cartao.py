@@ -12,6 +12,7 @@ LAT, LON = 41.135, -8.626          # Afurada (tempo e vento)
 MAR_LAT, MAR_LON = 41.14, -8.72    # ponto no mar ao largo (marés)
 TZ = "Europe/Lisbon"
 SAIDA = "cartao.png"
+ZH_OFFSET = 1.67                   # nível médio -> Zero Hidrográfico de Leixões (m)
 # --------------------------------
 
 W, H = 1080, 1760
@@ -92,6 +93,8 @@ def fetch():
             "hourly": "sea_level_height_msl",
         })
         tide = preencher(m["hourly"]["sea_level_height_msl"][:24])
+        if tide:
+            tide = [v + ZH_OFFSET for v in tide]
     except Exception as e:
         print("Marés indisponíveis:", e)
 
@@ -223,7 +226,7 @@ def render(data, path):
     # Maré
     ty = 1470
     RR(d, [60, ty, W-60, ty + 270], 36, PAINEL)
-    T(d, (100, ty + 28), "MARÉ  ·  Afurada (aprox.)", f(26), (170, 210, 255))
+    T(d, (100, ty + 28), "MARÉ  ·  alturas ao Zero Hidrográfico (aprox.)", f(26), (170, 210, 255))
     tide = data["tide"]
     if not tide:
         T(d, (W/2, ty + 150), "Sem dados de maré hoje", f(30, False), CLARO, True)
