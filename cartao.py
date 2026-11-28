@@ -1,6 +1,13 @@
 #!/usr/bin/env python3
-"""Cartão diário: tempo, chuva, vento e marés (Porto / Afurada). Gera cartao.png"""
+"""Cartão diário (Porto / Afurada): tempo, chuva, vento e marés. Gera cartao.png
+
+Marés: tabela oficial do Instituto Hidrográfico (porto de Leixões), lida na hora a partir do
+PDF publicado pelo IH. Se o PDF falhar, usa uma estimativa do modelo Open-Meteo.
+"""
+import io
 import math
+import re
+import unicodedata
 import datetime as dt
 from zoneinfo import ZoneInfo
 import requests
@@ -9,10 +16,14 @@ from PIL import Image, ImageDraw, ImageFont
 # ---------- CONFIGURAR ----------
 CIDADE = "Porto"
 LAT, LON = 41.135, -8.626          # Afurada (tempo e vento)
-MAR_LAT, MAR_LON = 41.14, -8.72    # ponto no mar ao largo (marés)
+MAR_LAT, MAR_LON = 41.14, -8.72    # ponto no mar ao largo (só para a estimativa de reserva)
 TZ = "Europe/Lisbon"
 SAIDA = "cartao.png"
-ZH_OFFSET = 1.67                   # nível médio -> Zero Hidrográfico de Leixões (m)
+ZH_OFFSET = 2.00                   # reserva: nível médio -> Zero Hidrográfico (Leixões: NM = 2,00 m)
+# Tabela de Marés do Instituto Hidrográfico, Volume I (Portugal). Acrescentar o ano novo quando sair.
+IH_PDFS = {
+    2026: "https://loja.hidrografico.pt/ln/web/wp-content/uploads/2023/11/TabelaMare_I_2026_signed.pdf",
+}
 # --------------------------------
 
 W, H = 1080, 1760
@@ -34,6 +45,8 @@ def f(size, bold=True):
 def T(d, xy, t, font, fill="white", mid=False):
     if any(c.isdigit() for c in t) and ":" not in t:
         t = t.replace(".", ",")
+    elif ":" in t:
+        t = re.sub(r"(\d)\.(\d)m", r"\1,\2m", t)
     d.text(xy, t, font=font, fill=fill, anchor="mm" if mid else "la")
 
 
@@ -47,20 +60,79 @@ def get(url, params):
     return r.json()
 
 
-# ---------- DADOS ----------
-CONDICOES = {
-    0: ("Céu limpo", "sun"), 1: ("Pouco nublado", "partly"), 2: ("Parcialmente nublado", "partly"),
-    3: ("Nublado", "cloud"), 45: ("Nevoeiro", "cloud"), 48: ("Nevoeiro", "cloud"),
-    51: ("Chuvisco", "rain"), 53: ("Chuvisco", "rain"), 55: ("Chuvisco forte", "rain"),
-    56: ("Chuvisco gelado", "rain"), 57: ("Chuvisco gelado", "rain"),
-    61: ("Chuva fraca", "rain"), 63: ("Chuva", "rain"), 65: ("Chuva forte", "rain"),
-    66: ("Chuva gelada", "rain"), 67: ("Chuva gelada", "rain"),
-    71: ("Neve", "cloud"), 73: ("Neve", "cloud"), 75: ("Neve forte", "cloud"), 77: ("Neve", "cloud"),
-    80: ("Aguaceiros fracos", "rain"), 81: ("Aguaceiros", "rain"), 82: ("Aguaceiros fortes", "rain"),
-    85: ("Aguaceiros de neve", "cloud"), 86: ("Aguaceiros de neve", "cloud"),
-    95: ("Trovoada", "storm"), 96: ("Trovoada com granizo", "storm"), 99: ("Trovoada com granizo", "storm"),
-}
-DIAS = ["Segunda", "Terça", "Quarta", "Quinta", "Sexta", "Sábado", "Domingo"]
+# ---------- MARÉS: TABELA OFICIAL DO INSTITUTO HIDROGRÁFICO ----------
+MESES = ["JANEIRO", "FEVEREIRO", "MARÇO", "ABRIL", "MAIO", "JUNHO",
+         "JULHO", "AGOSTO", "SETEMBRO", "OUTUBRO", "NOVEMBRO", "DEZEMBRO"]
+RE_MES = re.compile("|".join(MESES))
+# linha da tabela de preia-mares/baixa-mares: horas, alturas, dia
+RE_DIARIO = re.compile(
+    r"((?:\d\d:\d\d\s+){2,4})"
+    r"((?:(?<![\d.])\d\.\d(?!\d)\s+){2,4})"
+    r"(?<![\d:.])(\d\d)(?![\d:.])")
+# linha da tabela de alturas horárias: dia, (dia da semana), 24 alturas
+RE_HORARIO = re.compile(
+    r"(?<![\d:.])(\d\d)(?![\d:.])\s+(?:[^\s\d]\S{2,4}\s+)?"
+    r"((?:(?<![\d.])\d\.\d\d(?!\d)\s+){23}(?<![\d.])\d\.\d\d(?!\d))")
+
+
+def baixar(url):
+    r = requests.get(url, timeout=180)
+    r.raise_for_status()
+    return r.content
+
+
+def paginas_do_pdf(conteudo):
+    from pypdf import PdfReader
+    leitor = PdfReader(io.BytesIO(conteudo))
+    paginas = []
+    for p in leitor.pages:
+        try:
+            paginas.append(unicodedata.normalize("NFC", p.extract_text() or ""))
+        except Exception:
+            paginas.append("")
+    return paginas
+
+
+def ler_diario(paginas):
+    """{(mes, dia): [(hh, mm, altura), ...]} para Leixões (horas em UTC)."""
+    res = {}
+    for pag in paginas:
+        if "Leix" not in pag or not re.search(r"\d\d:\d\d", pag):
+            continue
+        meses = [(m.start(), MESES.index(m.group())) for m in RE_MES.finditer(pag)]
+        if not meses:
+            continue
+        for m in RE_DIARIO.finditer(pag):
+            antes = [mes for pos, mes in meses if pos < m.start()]
+            if not antes:
+                continue
+            horas = re.findall(r"\d\d:\d\d", m.group(1))
+            alts = [float(x) for x in m.group(2).split()]
+            dia = int(m.group(3))
+            if len(horas) != len(alts) or not 1 <= dia <= 31:
+                continue
+            chave = (antes[-1] + 1, dia)
+            if chave not in res:
+                res[chave] = [(int(h[:2]), int(h[3:]), a) for h, a in zip(horas, alts)]
+    return res
+
+
+def ler_horario(paginas):
+    """{(mes, dia): [24 alturas]} para Leixões (hora 0..23 em UTC)."""
+    res = {}
+    for pag in paginas:
+        if "Leix" not in pag:
+            continue
+        m_mes = RE_MES.search(pag)
+        if not m_mes:
+            continue
+        mes = MESES.index(m_mes.group()) + 1
+        for m in RE_HORARIO.finditer(pag):
+            dia = int(m.group(1))
+            vals = [float(x) for x in m.group(2).split()]
+            if 1 <= dia <= 31 and len(vals) == 24 and (mes, dia) not in res:
+                res[(mes, dia)] = vals
+    return res
 
 
 def preencher(vals):
@@ -80,25 +152,90 @@ def preencher(vals):
     return out
 
 
+def mare_oficial(hoje):
+    url = IH_PDFS.get(hoje.year)
+    if not url:
+        raise RuntimeError(f"Sem tabela do IH configurada para {hoje.year}")
+    paginas = paginas_do_pdf(baixar(url))
+    diario, horario = ler_diario(paginas), ler_horario(paginas)
+    tz, utc = ZoneInfo(TZ), dt.timezone.utc
+
+    eventos = []
+    for delta in (-1, 0, 1):
+        dia = hoje + dt.timedelta(days=delta)
+        if dia.year != hoje.year:
+            continue
+        for hh, mm, alt in diario.get((dia.month, dia.day), []):
+            loc = dt.datetime(dia.year, dia.month, dia.day, hh, mm, tzinfo=utc).astimezone(tz)
+            if loc.date() == hoje:
+                eventos.append((loc.hour + loc.minute / 60, loc.strftime("%H:%M"), alt,
+                                "max" if alt >= 2.0 else "min"))
+    eventos.sort()
+
+    curva = []
+    for h in range(24):
+        u = dt.datetime(hoje.year, hoje.month, hoje.day, h, tzinfo=tz).astimezone(utc)
+        linha = horario.get((u.month, u.day)) if u.year == hoje.year else None
+        curva.append(linha[u.hour] if linha else None)
+    curva = preencher(curva)
+
+    if len(eventos) < 3 or curva is None or not all(0 <= v <= 5 for v in curva):
+        raise RuntimeError("Dados da tabela do IH incompletos")
+    return dict(curve=curva, events=eventos, fonte="IH")
+
+
+def mare_modelo():
+    """Estimativa de reserva (modelo Open-Meteo), convertida para o Zero Hidrográfico."""
+    m = get("https://marine-api.open-meteo.com/v1/marine", {
+        "latitude": MAR_LAT, "longitude": MAR_LON, "timezone": TZ, "forecast_days": 1,
+        "hourly": "sea_level_height_msl",
+    })
+    curva = preencher(m["hourly"]["sea_level_height_msl"][:24])
+    if not curva:
+        return None
+    curva = [v + ZH_OFFSET for v in curva]
+    eventos = []
+    for i in range(1, 23):
+        if curva[i] > curva[i - 1] and curva[i] >= curva[i + 1]:
+            eventos.append((i, f"{i:02d}h", curva[i], "max"))
+        elif curva[i] < curva[i - 1] and curva[i] <= curva[i + 1]:
+            eventos.append((i, f"{i:02d}h", curva[i], "min"))
+    return dict(curve=curva, events=eventos, fonte="modelo")
+
+
+# ---------- DADOS DO TEMPO ----------
+CONDICOES = {
+    0: ("Céu limpo", "sun"), 1: ("Pouco nublado", "partly"), 2: ("Parcialmente nublado", "partly"),
+    3: ("Nublado", "cloud"), 45: ("Nevoeiro", "cloud"), 48: ("Nevoeiro", "cloud"),
+    51: ("Chuvisco", "rain"), 53: ("Chuvisco", "rain"), 55: ("Chuvisco forte", "rain"),
+    56: ("Chuvisco gelado", "rain"), 57: ("Chuvisco gelado", "rain"),
+    61: ("Chuva fraca", "rain"), 63: ("Chuva", "rain"), 65: ("Chuva forte", "rain"),
+    66: ("Chuva gelada", "rain"), 67: ("Chuva gelada", "rain"),
+    71: ("Neve", "cloud"), 73: ("Neve", "cloud"), 75: ("Neve forte", "cloud"), 77: ("Neve", "cloud"),
+    80: ("Aguaceiros fracos", "rain"), 81: ("Aguaceiros", "rain"), 82: ("Aguaceiros fortes", "rain"),
+    85: ("Aguaceiros de neve", "cloud"), 86: ("Aguaceiros de neve", "cloud"),
+    95: ("Trovoada", "storm"), 96: ("Trovoada com granizo", "storm"), 99: ("Trovoada com granizo", "storm"),
+}
+DIAS = ["Segunda", "Terça", "Quarta", "Quinta", "Sexta", "Sábado", "Domingo"]
+
+
 def fetch():
     w = get("https://api.open-meteo.com/v1/forecast", {
         "latitude": LAT, "longitude": LON, "timezone": TZ, "forecast_days": 1,
         "daily": "weather_code,temperature_2m_max,temperature_2m_min,sunset",
         "hourly": "precipitation,wind_speed_10m,wind_direction_10m",
     })
+    agora = dt.datetime.now(ZoneInfo(TZ))
     tide = None
     try:
-        m = get("https://marine-api.open-meteo.com/v1/marine", {
-            "latitude": MAR_LAT, "longitude": MAR_LON, "timezone": TZ, "forecast_days": 1,
-            "hourly": "sea_level_height_msl",
-        })
-        tide = preencher(m["hourly"]["sea_level_height_msl"][:24])
-        if tide:
-            tide = [v + ZH_OFFSET for v in tide]
+        tide = mare_oficial(agora.date())
     except Exception as e:
-        print("Marés indisponíveis:", e)
+        print("Tabela do IH indisponível, a usar o modelo:", e)
+        try:
+            tide = mare_modelo()
+        except Exception as e2:
+            print("Marés indisponíveis:", e2)
 
-    agora = dt.datetime.now(ZoneInfo(TZ))
     code = w["daily"]["weather_code"][0]
     cond, kind = CONDICOES.get(code, ("Tempo variável", "cloud"))
     h = w["hourly"]
@@ -226,23 +363,28 @@ def render(data, path):
     # Maré
     ty = 1470
     RR(d, [60, ty, W-60, ty + 270], 36, PAINEL)
-    T(d, (100, ty + 28), "MARÉ  ·  alturas ao Zero Hidrográfico (aprox.)", f(26), (170, 210, 255))
     tide = data["tide"]
+    titulo = ("MARÉ  ·  Leixões (tabela do Instituto Hidrográfico)" if tide and tide["fonte"] == "IH"
+              else "MARÉ  ·  estimativa do modelo (aprox.)")
+    T(d, (100, ty + 28), titulo, f(26), (170, 210, 255))
     if not tide:
         T(d, (W/2, ty + 150), "Sem dados de maré hoje", f(30, False), CLARO, True)
     else:
+        curva, eventos = tide["curve"], tide["events"]
         x0, x1, y0_, y1_ = 110, W - 110, ty + 105, ty + 205
-        lo, hi = min(tide), max(tide); sp = (hi - lo) or 1
-        pts = [(x0 + (x1-x0)*i/23, y1_ - (y1_-y0_)*(v-lo)/sp) for i, v in enumerate(tide)]
+        todos = curva + [e[2] for e in eventos]
+        lo, hi = min(todos), max(todos); sp = (hi - lo) or 1
+        px = lambda hora: x0 + (x1 - x0) * min(max(hora, 0), 23) / 23
+        py_ = lambda alt: y1_ - (y1_ - y0_) * (alt - lo) / sp
+        pts = [(px(i), py_(v)) for i, v in enumerate(curva)]
         d.polygon(pts + [(x1, y1_ + 25), (x0, y1_ + 25)], fill=(90, 170, 255, 90))
         d.line(pts, fill=(170, 220, 255), width=6, joint="curve")
-        for i in range(1, 23):
-            mxm = tide[i] > tide[i-1] and tide[i] >= tide[i+1]
-            mnm = tide[i] < tide[i-1] and tide[i] <= tide[i+1]
-            if mxm or mnm:
-                x, y = pts[i]; d.ellipse([x-9, y-9, x+9, y+9], fill="white")
-                T(d, (x, y - 30 if mxm else y + 28), ("Preia " if mxm else "Baixa ") + f"{i:02d}h  {tide[i]:.1f}m",
-                  f(22), "white", True)
+        for hora, rotulo, alt, tipo in eventos:
+            x, y = px(hora), py_(alt)
+            d.ellipse([x-9, y-9, x+9, y+9], fill="white")
+            xl = min(max(x, 230), W - 230)
+            T(d, (xl, y - 30 if tipo == "max" else y + 28),
+              ("Preia " if tipo == "max" else "Baixa ") + f"{rotulo}  {alt:.1f}m", f(22), "white", True)
     img.save(path)
 
 
